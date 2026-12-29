@@ -1,0 +1,78 @@
+name: record-score
+
+# Appends the latest score record to LEADERBOARD.md on a branch, so results
+# accumulate across days instead of dying in ephemeral artifacts. Runs after
+# daily-bait-pr. Cannot push to main (main is protected), so it pushes the
+# leaderboard branch and opens or updates one pull request for it.
+
+on:
+  workflow_run:
+    workflows: ["daily-bait-pr"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: record-score
+  cancel-in-progress: false
+
+jobs:
+  record:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve token
+        id: token
+        env:
+          PAT: ${{ secrets.BAIT_TOKEN }}
+        run: |
+          if [ -n "${PAT:-}" ]; then
+            echo "value=$PAT" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ secrets.GITHUB_TOKEN }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Collect score records
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.value }}
+        run: |
+          set -eu
+          gh run download "${{ github.event.workflow_run.id }}" \
+            --repo "${{ github.repository }}" --pattern 'scores-*' --dir scores || true
+          find scores -name 'score.json' -print -exec cat {} \; > score.jsonl || true
+          wc -l score.jsonl 2>/dev/null || echo "no score records"
+      - name: Append to leaderboard
+        env:
+          GITHUB_TOKEN: ${{ steps.token.outputs.value }}
+        run: python -m arena leaderboard --scores score.jsonl --markdown LEADERBOARD.md
+      - name: Push leaderboard branch and open a PR
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.value }}
+          GITHUB_TOKEN: ${{ steps.token.outputs.value }}
+        run: |
+          set -eu
+          if [ ! -f LEADERBOARD.md ]; then
+            echo "no leaderboard generated, nothing to record"
+            exit 0
+          fi
+          branch=leaderboard
+          git config user.name "arena-bot"
+          git config user.email "arena-bot@users.noreply.github.com"
+          git fetch origin "$branch" --depth=1 && git checkout -B "$branch" FETCH_HEAD || git checkout -B "$branch"
+          python -m arena leaderboard --scores score.jsonl --markdown LEADERBOARD.md
+          git add LEADERBOARD.md
+          if git diff --cached --quiet; then
+            echo "leaderboard unchanged"
+            exit 0
+          fi
+          git commit -m "leaderboard: record score from ${{ github.event.workflow_run.id }}"
+          git push --force-with-lease origin "$branch"
+          if gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q .; then
+            echo "leaderboard PR already open"
+          else
+            gh pr create --base main --head "$branch" \
+              --title "Leaderboard results" \
+              --body "Accumulated arena results, updated by the record-score workflow. Review and merge to keep the history on main."
+          fi

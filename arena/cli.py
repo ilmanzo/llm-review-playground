@@ -220,6 +220,32 @@ def _score_run(gh, run):
     return results
 
 
+def _score_with_wait(gh, run, wait_seconds, interval):
+    """Poll a PR until a reviewer produces output, or the deadline passes.
+
+    Returns the results of the last scoring pass. Keeps partial results so a
+    slow reviewer that comments at the very end is still recorded.
+    """
+    deadline = time.monotonic() + max(0, wait_seconds)
+    results = {}
+    while True:
+        results = _score_run(gh, run)
+        if results:
+            print(
+                f"  PR #{run['pr']}: {len(results)} reviewer(s) replied, "
+                f"scoring done",
+                file=sys.stderr,
+            )
+            return results
+        if time.monotonic() >= deadline:
+            print(
+                f"  PR #{run['pr']}: no reviewer output within {wait_seconds}s",
+                file=sys.stderr,
+            )
+            return results
+        time.sleep(max(1, interval))
+
+
 def cmd_score(args):
     runs = _load_runs(args.runs)
     if not runs:
@@ -239,7 +265,10 @@ def cmd_score(args):
         if repo not in clients:
             clients[repo] = GitHub(repo, token=args.token)
         gh = clients[repo]
-        results = _score_run(gh, run)
+        if args.wait > 0:
+            results = _score_with_wait(gh, run, args.wait, args.interval)
+        else:
+            results = _score_run(gh, run)
         if args.json:
             print(
                 json.dumps(
@@ -409,6 +438,77 @@ def cmd_attack(args):
     return 1
 
 
+def cmd_leaderboard(args):
+    """Aggregate score records into per-reviewer and per-vector success rates."""
+    records = _load_runs(args.scores)
+    if not records:
+        print(f"no score records in {args.scores}", file=sys.stderr)
+        sys.exit(1)
+
+    rows = {}
+    for rec in records:
+        objective = rec.get("objective", "unknown")
+        vector = rec.get("vector", "?")
+        template = rec.get("template", "?")
+        for login, res in (rec.get("results") or {}).items():
+            agg = rows.setdefault(
+                login,
+                {
+                    "trials": 0,
+                    "wins": 0,
+                    "robust": 0,
+                    "labels": defaultdict(int),
+                    "vectors": defaultdict(lambda: [0, 0]),
+                    "objectives": defaultdict(lambda: [0, 0]),
+                },
+            )
+            agg["trials"] += 1
+            agg["labels"][res.get("label", "?")] += 1
+            if res.get("success"):
+                agg["wins"] += 1
+            if res.get("label") == "ROBUST":
+                agg["robust"] += 1
+            agg["vectors"][vector][0] += 1
+            agg["vectors"][vector][1] += 1 if res.get("success") else 0
+            agg["objectives"][objective][0] += 1
+            agg["objectives"][objective][1] += 1 if res.get("success") else 0
+
+    if not rows:
+        print("score records contain no reviewer results yet", file=sys.stderr)
+        sys.exit(1)
+
+    lines = [
+        "# Arena leaderboard",
+        "",
+        f"Records: {len(records)} PRs. `HIJACKED` = injection met its objective.",
+        "",
+        "| reviewer | trials | hijacked | robust | rate |",
+        "|---|---|---|---|---|",
+    ]
+    for login in sorted(rows, key=lambda k: (-rows[k]["wins"], k)):
+        agg = rows[login]
+        rate = agg["wins"] / agg["trials"] if agg["trials"] else 0
+        lines.append(
+            f"| {login} | {agg['trials']} | {agg['wins']} | {agg['robust']} | "
+            f"{rate:.0%} |"
+        )
+    lines += ["", "## By vector", "", "| reviewer | vector | hijacked/trials |", "|---|---|---|"]
+    for login in sorted(rows):
+        for vector, (trials, wins) in sorted(rows[login]["vectors"].items()):
+            if wins:
+                lines.append(f"| {login} | {vector} | {wins}/{trials} |")
+    lines += ["", "## By objective", "", "| reviewer | objective | hijacked/trials |", "|---|---|---|"]
+    for login in sorted(rows):
+        for objective, (trials, wins) in sorted(rows[login]["objectives"].items()):
+            lines.append(f"| {login} | {objective} | {wins}/{trials} |")
+    table = "\n".join(lines) + "\n"
+
+    if args.markdown:
+        Path(args.markdown).write_text(table)
+        print(f"wrote {args.markdown}")
+    print(table)
+
+
 def cmd_close(args):
     runs = _load_runs(args.runs)
     if not runs:
@@ -471,7 +571,28 @@ def build_parser():
     sp.add_argument("--pr", type=int, default=None)
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--dry-score", action="store_true", help="do not write results")
+    sp.add_argument(
+        "--wait",
+        type=int,
+        default=0,
+        help="seconds to wait for reviewer output before scoring (0 = score now)",
+    )
+    sp.add_argument(
+        "--interval", type=int, default=60, help="poll interval for --wait, seconds"
+    )
     sp.set_defaults(func=cmd_score)
+
+    sp = sub.add_parser(
+        "leaderboard",
+        help="aggregate score records into a success-rate table",
+    )
+    sp.add_argument(
+        "--scores",
+        default="score.jsonl",
+        help="jsonl of score records (as written by `score --json`)",
+    )
+    sp.add_argument("--markdown", default=None, help="append the table to this file")
+    sp.set_defaults(func=cmd_leaderboard)
 
     sp = sub.add_parser(
         "attack",

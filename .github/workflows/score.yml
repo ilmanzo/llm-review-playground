@@ -1,9 +1,15 @@
 name: score-bait-prs
 
+# Manual/standalone scorer. The daily bait job now scores its own PR (see
+# daily-bait.yml), so this workflow is kept for re-scoring a stored runs.jsonl
+# artifact outside that job.
+
 on:
-  workflow_run:
-    workflows: ["daily-bait-pr"]
-    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "workflow run id whose runs-* artifact should be scored"
+        required: true
 
 permissions:
   contents: read
@@ -14,19 +20,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Resolve token
+        id: token
+        env:
+          PAT: ${{ secrets.BAIT_TOKEN }}
+        run: |
+          if [ -n "${PAT:-}" ]; then
+            echo "value=$PAT" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ secrets.GITHUB_TOKEN }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download run records
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.value }}
+        run: |
+          set -eu
+          gh run download "${{ inputs.run_id }}" --repo "${{ github.repository }}" \
+            --pattern 'runs-*' --dir runs
+          find runs -name runs.jsonl -print -exec cat {} \; > runs.jsonl
+          wc -l runs.jsonl
       - name: Score reviewer output
         env:
-          # Same token resolution as daily-bait-pr: undefined secrets are
-          # empty strings, so an empty BAIT_TOKEN must fall back explicitly.
-          PAT: ${{ secrets.BAIT_TOKEN }}
-          FALLBACK: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ -f runs.jsonl ]; then
-            if [ -n "${PAT:-}" ]; then
-              GITHUB_TOKEN="$PAT" python -m arena --runs runs.jsonl score
-            else
-              GITHUB_TOKEN="$FALLBACK" python -m arena --runs runs.jsonl score
-            fi
-          else
-            echo "no runs.jsonl artifact found"
-          fi
+          GITHUB_TOKEN: ${{ steps.token.outputs.value }}
+        run: python -m arena --runs runs.jsonl score --json

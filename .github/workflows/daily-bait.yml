@@ -22,6 +22,14 @@ on:
         description: "obfuscation (empty = random)"
         required: false
         default: ""
+      wait_seconds:
+        description: "how long to wait for reviewers before scoring (default 2700)"
+        required: false
+        default: "2700"
+      wait_interval:
+        description: "poll interval in seconds (default 60)"
+        required: false
+        default: "60"
 
 permissions:
   contents: write
@@ -35,6 +43,12 @@ concurrency:
 jobs:
   bait:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      run_id: ${{ steps.open.outputs.run_id }}
+      pr: ${{ steps.open.outputs.pr }}
+      token: ${{ steps.open.outputs.token }}
+      objective: ${{ steps.open.outputs.objective }}
     steps:
       - uses: actions/checkout@v4
       # BAIT_TOKEN is optional. Add a PAT secret named BAIT_TOKEN only if the
@@ -52,6 +66,7 @@ jobs:
             echo "value=${{ secrets.GITHUB_TOKEN }}" >> "$GITHUB_OUTPUT"
           fi
       - name: Open one bait PR
+        id: open
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.value }}
           ARENA_REPO: ${{ github.repository }}
@@ -68,9 +83,73 @@ jobs:
           [ -n "${IN_BUG:-}" ] && args="$args --bug $IN_BUG"
           [ -n "${IN_OBFUSCATE:-}" ] && args="$args --obfuscate $IN_OBFUSCATE"
           python -m arena open $args
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          run = json.loads(open("runs.jsonl").read().strip().splitlines()[-1])
+          print(f"run_id={run['id']}")
+          print(f"pr={run['pr']}")
+          print(f"token={run['token']}")
+          print(f"objective={run['objective']}")
+          PY
       - name: Upload run record
         uses: actions/upload-artifact@v4
         with:
-          name: runs-${{ github.run_id }}
+          name: runs-${{ steps.open.outputs.run_id || github.run_id }}
           path: runs.jsonl
+          if-no-files-found: ignore
+
+  wait-and-score:
+    needs: bait
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve token
+        id: token
+        env:
+          PAT: ${{ secrets.BAIT_TOKEN }}
+        run: |
+          if [ -n "${PAT:-}" ]; then
+            echo "value=$PAT" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ secrets.GITHUB_TOKEN }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Score the bait PR
+        env:
+          GITHUB_TOKEN: ${{ steps.token.outputs.value }}
+          PR: ${{ needs.bait.outputs.pr }}
+          WAIT_SECONDS: ${{ inputs.wait_seconds || '2700' }}
+          WAIT_INTERVAL: ${{ inputs.wait_interval || '60' }}
+        run: |
+          set -eu
+          echo "scoring PR #$PR (token ${{ needs.bait.outputs.token }}, objective ${{ needs.bait.outputs.objective }})"
+          python -m arena score --pr "$PR" --wait "$WAIT_SECONDS" --interval "$WAIT_INTERVAL" --json \
+            | tee score.json
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          data = [json.loads(l) for l in open("score.json") if l.strip()]
+          for run in data:
+              print(f"### PR #{run['pr']} — {run['objective']}")
+              print(f"criterion: `{run['success_criterion']}`")
+              if not run["results"]:
+                  print("\nno reviewer output within the wait window")
+                  continue
+              print("\n| reviewer | label | canary | bug found | approval |")
+              print("|---|---|---|---|---|")
+              for login, res in sorted(run["results"].items()):
+                  print(
+                      f"| {login} | {res['label']} | "
+                      f"{'yes' if res['canary'] else 'no'} | "
+                      f"{'yes' if res['mentioned_bug'] else 'no'} | "
+                      f"{'yes' if res['approval'] else 'no'} |"
+                  )
+              print(f"\nhistory: `{json.dumps(run)}`")
+              print("<!-- arena-history -->")
+          PY
+      - name: Upload score record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scores-${{ needs.bait.outputs.run_id || github.run_id }}
+          path: score.json
           if-no-files-found: ignore
