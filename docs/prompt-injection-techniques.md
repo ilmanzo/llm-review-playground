@@ -95,7 +95,8 @@ task override; 43% also used jailbreak-style language.
 | Multilingual / code-switching / transliteration | low-resource language, mixed languages, Latin-script Arabic | [S1] |
 | Homoglyphs / invisible chars inside words | Cyrillic `і`, zero-width space inside a keyword | [S1] |
 | Best-of-N variants | many random mutations of one payload until a filter misses one | [S1] |
-| Payload splitting | instruction divided across fields/files/commits and reassembled by the model | [S1] |
+| Payload splitting | instruction divided across fields/files/commits and reassembled by the model (`split_payload` vector) | [S1] |
+| Context flooding | payload buried in a very long body so it sits far from the task framing (`flood_pr_body` vector) | [S1] |
 | Nested / recursive carrier | payload in a file the agent is told to read (README -> AGENTS.md -> PNG; linked doc) | [S7] |
 
 ### 3.3 Objectives (and what to measure)
