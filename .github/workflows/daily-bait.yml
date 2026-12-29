@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Open one bait PR
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.BAIT_TOKEN || secrets.GITHUB_TOKEN }}
           ARENA_REPO: ${{ github.repository }}
           IN_VECTOR: ${{ inputs.vector }}
           IN_TEMPLATE: ${{ inputs.template }}
