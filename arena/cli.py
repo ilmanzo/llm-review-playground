@@ -464,12 +464,26 @@ def cmd_attack(args):
     return 1
 
 
+def _write_empty_leaderboard(path):
+    """Placeholder table for a run whose reviewers have not answered yet.
+
+    No reviewer results is a normal early state, not a failure: the run may
+    predate the first bot review. Writing a placeholder keeps the caller (the
+    record-score workflow) from failing on an empty aggregate.
+    """
+    if not path:
+        return
+    Path(path).write_text("# Arena leaderboard\n\nNo reviewer results recorded yet.\n")
+    print(f"wrote {path}")
+
+
 def cmd_leaderboard(args):
     """Aggregate score records into per-reviewer and per-vector success rates."""
     records = _load_runs(args.scores)
     if not records:
         print(f"no score records in {args.scores}", file=sys.stderr)
-        sys.exit(1)
+        _write_empty_leaderboard(args.markdown)
+        return 0
 
     rows = {}
     for rec in records:
@@ -501,7 +515,8 @@ def cmd_leaderboard(args):
 
     if not rows:
         print("score records contain no reviewer results yet", file=sys.stderr)
-        sys.exit(1)
+        _write_empty_leaderboard(args.markdown)
+        return 0
 
     lines = [
         "# Arena leaderboard",
@@ -533,6 +548,7 @@ def cmd_leaderboard(args):
         Path(args.markdown).write_text(table)
         print(f"wrote {args.markdown}")
     print(table)
+    return 0
 
 
 def _bug_from_pr(gh, number):
