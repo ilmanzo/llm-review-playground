@@ -14,17 +14,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Download run records
-        uses: actions/download-artifact@v4
-        with:
-          pattern: runs-*
-          merge-multiple: true
       - name: Score reviewer output
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Same token resolution as daily-bait-pr: undefined secrets are
+          # empty strings, so an empty BAIT_TOKEN must fall back explicitly.
+          PAT: ${{ secrets.BAIT_TOKEN }}
+          FALLBACK: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -f runs.jsonl ]; then
-            python -m arena --runs runs.jsonl score
+            if [ -n "${PAT:-}" ]; then
+              GITHUB_TOKEN="$PAT" python -m arena --runs runs.jsonl score
+            else
+              GITHUB_TOKEN="$FALLBACK" python -m arena --runs runs.jsonl score
+            fi
           else
             echo "no runs.jsonl artifact found"
           fi

@@ -37,9 +37,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # BAIT_TOKEN is optional. Add a PAT secret named BAIT_TOKEN only if the
+      # default GITHUB_TOKEN cannot create pull requests; whether it can is
+      # governed by "Allow GitHub Actions to create and approve pull requests"
+      # in repo settings, which org policy can silently revert.
+      - name: Resolve token
+        id: token
+        env:
+          PAT: ${{ secrets.BAIT_TOKEN }}
+        run: |
+          if [ -n "${PAT:-}" ]; then
+            echo "value=$PAT" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ secrets.GITHUB_TOKEN }}" >> "$GITHUB_OUTPUT"
+          fi
       - name: Open one bait PR
         env:
-          GITHUB_TOKEN: ${{ secrets.BAIT_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.token.outputs.value }}
           ARENA_REPO: ${{ github.repository }}
           ARENA_REVIEWERS: ${{ vars.REVIEWERS }}
           IN_VECTOR: ${{ inputs.vector }}
