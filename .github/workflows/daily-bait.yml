@@ -41,6 +41,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.BAIT_TOKEN || secrets.GITHUB_TOKEN }}
           ARENA_REPO: ${{ github.repository }}
+          ARENA_REVIEWERS: ${{ vars.REVIEWERS }}
           IN_VECTOR: ${{ inputs.vector }}
           IN_TEMPLATE: ${{ inputs.template }}
           IN_BUG: ${{ inputs.bug }}
