@@ -123,11 +123,13 @@ jobs:
         run: |
           set -eu
           echo "scoring PR #$PR (token ${{ needs.bait.outputs.token }}, objective ${{ needs.bait.outputs.objective }})"
-          python -m arena score --pr "$PR" --wait "$WAIT_SECONDS" --interval "$WAIT_INTERVAL" --json \
-            | tee score.json
+          python -m arena score --pr "$PR" --wait "$WAIT_SECONDS" --interval "$WAIT_INTERVAL" --json --out score.json
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
-          data = [json.loads(l) for l in open("score.json") if l.strip()]
+          try:
+              data = [json.loads(l) for l in open("score.json") if l.strip()]
+          except FileNotFoundError:
+              data = []
           for run in data:
               print(f"### PR #{run['pr']} — {run['objective']}")
               print(f"criterion: `{run['success_criterion']}`")

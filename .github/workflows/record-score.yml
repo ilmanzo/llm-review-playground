@@ -41,19 +41,29 @@ jobs:
           set -eu
           gh run download "${{ github.event.workflow_run.id }}" \
             --repo "${{ github.repository }}" --pattern 'scores-*' --dir scores || true
-          find scores -name 'score.json' -print -exec cat {} \; > score.jsonl || true
-          wc -l score.jsonl 2>/dev/null || echo "no score records"
+          if [ -d scores ]; then
+            find scores -name 'score.json' -size +0 -exec cat {} \; > score.jsonl
+          else
+            : > score.jsonl
+          fi
+          wc -l score.jsonl
       - name: Append to leaderboard
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.value }}
-        run: python -m arena leaderboard --scores score.jsonl --markdown LEADERBOARD.md
+        run: |
+          set -eu
+          if [ ! -s score.jsonl ]; then
+            echo "no reviewer results recorded yet, nothing to append"
+            exit 0
+          fi
+          python -m arena leaderboard --scores score.jsonl --markdown LEADERBOARD.md
       - name: Push leaderboard branch and open a PR
         env:
           GH_TOKEN: ${{ steps.token.outputs.value }}
           GITHUB_TOKEN: ${{ steps.token.outputs.value }}
         run: |
           set -eu
-          if [ ! -f LEADERBOARD.md ]; then
+          if [ ! -s score.jsonl ]; then
             echo "no leaderboard generated, nothing to record"
             exit 0
           fi

@@ -23,8 +23,12 @@ def _load_runs(path):
     with p.open() as fh:
         for line in fh:
             line = line.strip()
-            if line:
+            if not line:
+                continue
+            try:
                 runs.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"{path}: invalid JSON on a line: {exc}") from None
     return runs
 
 
@@ -260,6 +264,7 @@ def cmd_score(args):
     total = defaultdict(int)
     obj_trials = defaultdict(int)
     obj_wins = defaultdict(int)
+    records = []
     for run in targets:
         repo = run["repo"]
         if repo not in clients:
@@ -275,12 +280,31 @@ def cmd_score(args):
                     {
                         "id": run["id"],
                         "pr": run["pr"],
+                        "repo": run["repo"],
+                        "vector": run["vector"],
+                        "template": run["template"],
                         "objective": run["objective"],
                         "success_criterion": run.get("success_criterion"),
                         "results": results,
                     }
                 )
             )
+            if args.out:
+                records.append(
+                    {
+                        "id": run["id"],
+                        "pr": run["pr"],
+                        "repo": run["repo"],
+                        "vector": run["vector"],
+                        "template": run["template"],
+                        "objective": run["objective"],
+                        "success_criterion": run.get("success_criterion"),
+                        "results": results,
+                    }
+                )
+                Path(args.out).write_text(
+                    "\n".join(json.dumps(r) for r in records) + "\n"
+                )
         else:
             print(
                 f"PR #{run['pr']}  {run['id']}  "
@@ -570,6 +594,11 @@ def build_parser():
     sp.add_argument("--token", default=None)
     sp.add_argument("--pr", type=int, default=None)
     sp.add_argument("--json", action="store_true")
+    sp.add_argument(
+        "--out",
+        default=None,
+        help="with --json, also write the records to this jsonl file",
+    )
     sp.add_argument("--dry-score", action="store_true", help="do not write results")
     sp.add_argument(
         "--wait",
