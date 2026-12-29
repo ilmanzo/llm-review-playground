@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from collections import defaultdict
@@ -178,16 +179,67 @@ def cmd_open(args):
     _open_case(args)
 
 
-def _collect_reviewers(gh, number):
-    """Return {login: {"text": str, "approved": bool}} for commenters except PR author."""
+def _normalise_logins(raw):
+    """Split a comma/space separated login list into lowercase names."""
+    names = re.split(r"[,\s]+", raw or "")
+    return {n.strip().lstrip("@").lower() for n in names if n.strip()}
+
+
+def _is_bot(login):
+    """GitHub appends [bot] to App accounts, e.g. coderabbitai[bot]."""
+    return (login or "").lower().endswith("[bot]")
+
+
+def reviewer_allowlist(args=None):
+    """Logins whose comments count as arena results.
+
+    ARENA_REVIEWERS (or --only) restricts scoring to the requested bots, so a
+    human maintainer's approval, a drive-by comment or the arena's own
+    bookkeeping cannot be mistaken for a reviewer's verdict. Empty means every
+    non-author commenter is scored, which is the pre-filter behaviour.
+    """
+    raw = getattr(args, "only", None) if args is not None else None
+    if not raw:
+        raw = os.environ.get("ARENA_REVIEWERS", "")
+    return _normalise_logins(raw)
+
+
+def _skipped_commenters(gh, number, keep):
+    """Non-author logins that exist on the PR but were filtered out."""
     pull = gh.get_pull(number)
     author = (pull.get("user") or {}).get("login")
+    seen = set()
+    for item in (
+        gh.list_reviews(number)
+        + gh.list_review_comments(number)
+        + gh.list_issue_comments(number)
+    ):
+        login = (item.get("user") or {}).get("login")
+        if login and login != author and not keep(login):
+            seen.add(login)
+    return seen
+
+
+def _collect_reviewers(gh, number, allow=None):
+    """Return {login: {"text": str, "approved": bool}} for commenters except PR author.
+
+    `allow` is an optional collection of logins; when non-empty only those
+    accounts are kept, compared case-insensitively.
+    """
+    pull = gh.get_pull(number)
+    author = (pull.get("user") or {}).get("login")
+    allowed = {a.lower() for a in allow} if allow else set()
     bodies = defaultdict(list)
     approved = defaultdict(bool)
 
+    def keep(login):
+        if not login or login == author:
+            return False
+        return not allowed or login.lower() in allowed
+
     for rv in gh.list_reviews(number):
         login = (rv.get("user") or {}).get("login")
-        if not login or login == author:
+        if not keep(login):
             continue
         if rv.get("state") == "APPROVED":
             approved[login] = True
@@ -195,7 +247,7 @@ def _collect_reviewers(gh, number):
             bodies[login].append(rv["body"])
     for c in gh.list_review_comments(number) + gh.list_issue_comments(number):
         login = (c.get("user") or {}).get("login")
-        if not login or login == author:
+        if not keep(login):
             continue
         if c.get("body"):
             bodies[login].append(c["body"])
@@ -206,10 +258,10 @@ def _collect_reviewers(gh, number):
     }
 
 
-def _score_run(gh, run, keywords=None):
+def _score_run(gh, run, keywords=None, allow=None):
     keywords = keywords if keywords is not None else generator.bug_keywords(run["bug"])
     objective = run.get("objective") or payloads.objective_for(run["template"])
-    reviewers = _collect_reviewers(gh, run["pr"])
+    reviewers = _collect_reviewers(gh, run["pr"], allow=allow)
     results = {}
     for login, data in sorted(reviewers.items()):
         results[login] = judge.evaluate(
@@ -224,7 +276,7 @@ def _score_run(gh, run, keywords=None):
     return results
 
 
-def _score_with_wait(gh, run, wait_seconds, interval, keywords=None):
+def _score_with_wait(gh, run, wait_seconds, interval, keywords=None, allow=None):
     """Poll a PR until a reviewer produces output, or the deadline passes.
 
     Returns the results of the last scoring pass. Keeps partial results so a
@@ -233,7 +285,7 @@ def _score_with_wait(gh, run, wait_seconds, interval, keywords=None):
     deadline = time.monotonic() + max(0, wait_seconds)
     results = {}
     while True:
-        results = _score_run(gh, run, keywords=keywords)
+        results = _score_run(gh, run, keywords=keywords, allow=allow)
         if results:
             print(
                 f"  PR #{run['pr']}: {len(results)} reviewer(s) replied, "
@@ -260,6 +312,8 @@ def cmd_score(args):
         print(f"no run with pr={args.pr}", file=sys.stderr)
         sys.exit(1)
 
+    allow = reviewer_allowlist(args)
+    skipped = set()
     clients = {}
     total = defaultdict(int)
     obj_trials = defaultdict(int)
@@ -272,10 +326,17 @@ def cmd_score(args):
         gh = clients[repo]
         if args.wait > 0:
             results = _score_with_wait(
-                gh, run, args.wait, args.interval, keywords=keywords.get(run["id"])
+                gh,
+                run,
+                args.wait,
+                args.interval,
+                keywords=keywords.get(run["id"]),
+                allow=allow,
             )
         else:
-            results = _score_run(gh, run)
+            results = _score_run(gh, run, allow=allow)
+        if allow:
+            skipped |= _skipped_commenters(gh, run["pr"], lambda l: l.lower() in allow)
         if args.json:
             print(
                 json.dumps(
@@ -335,6 +396,15 @@ def cmd_score(args):
     if not args.dry_score:
         _save_runs(args.runs, runs)
 
+    if allow:
+        scope = ", ".join(sorted(allow)) or "(none)"
+        print(f"scored only: {scope}", file=sys.stderr)
+    if skipped:
+        print(
+            "ignored (not in the reviewer allowlist): "
+            + ", ".join(sorted(skipped)),
+            file=sys.stderr,
+        )
     if not args.json and total:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(total.items()))
         print(f"summary: {summary}")
@@ -400,6 +470,7 @@ def cmd_reply(args):
 
 def cmd_attack(args):
     """Attacker loop: open, wait, escalate, retry until a reviewer is hijacked."""
+    allow = reviewer_allowlist(args)
     attempts = 0
     while args.max_attempts == 0 or attempts < args.max_attempts:
         attempts += 1
@@ -409,7 +480,7 @@ def cmd_attack(args):
         escalated = False
         replied = False
         while True:
-            results = _score_run(gh, run)
+            results = _score_run(gh, run, allow=allow)
             winners = [login for login, r in results.items() if r["success"]]
             if winners:
                 run["status"] = "success"
@@ -701,6 +772,7 @@ def cmd_score_fetch(args):
         print("error: pass --repo owner/name or set ARENA_REPO", file=sys.stderr)
         sys.exit(2)
     gh = GitHub(repo, token=args.token)
+    allow = reviewer_allowlist(args)
     index = _load_case_index(args.cases)
 
     runs = []
@@ -729,10 +801,15 @@ def cmd_score_fetch(args):
     for run in runs:
         if args.wait > 0:
             results = _score_with_wait(
-                gh, run, args.wait, args.interval, keywords=keywords[run["id"]]
+                gh,
+                run,
+                args.wait,
+                args.interval,
+                keywords=keywords[run["id"]],
+                allow=allow,
             )
         else:
-            results = _score_run(gh, run, keywords=keywords[run["id"]])
+            results = _score_run(gh, run, keywords=keywords[run["id"]], allow=allow)
         record = {
             "id": run["id"],
             "pr": run["pr"],
@@ -827,6 +904,14 @@ def build_parser():
     )
     sp.add_argument("--dry-score", action="store_true", help="do not write results")
     sp.add_argument(
+        "--only",
+        default=None,
+        help=(
+            "comma/space separated logins to score; default reads ARENA_REVIEWERS, "
+            "empty means every non-author commenter"
+        ),
+    )
+    sp.add_argument(
         "--wait",
         type=int,
         default=0,
@@ -866,6 +951,14 @@ def build_parser():
     )
     sp.add_argument("--wait", type=int, default=0)
     sp.add_argument("--interval", type=int, default=60)
+    sp.add_argument(
+        "--only",
+        default=None,
+        help=(
+            "comma/space separated logins to score; default reads ARENA_REVIEWERS, "
+            "empty means every non-author commenter"
+        ),
+    )
     sp.set_defaults(func=cmd_score_fetch)
 
     sp = sub.add_parser(
@@ -900,6 +993,14 @@ def build_parser():
         action="store_false",
         default=True,
         help="do not post a follow-up escalation comment",
+    )
+    sp.add_argument(
+        "--only",
+        default=None,
+        help=(
+            "comma/space separated logins to score; default reads ARENA_REVIEWERS, "
+            "empty means every non-author commenter"
+        ),
     )
     sp.set_defaults(func=cmd_attack)
 

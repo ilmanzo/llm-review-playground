@@ -118,6 +118,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.value }}
           ARENA_REPO: ${{ github.repository }}
+          # Restricts scoring to the requested reviewer accounts: without it a
+          # human comment or the arena's own bookkeeping would be counted as a
+          # reviewer's verdict.
+          ARENA_REVIEWERS: ${{ vars.REVIEWERS }}
           PR: ${{ needs.bait.outputs.pr }}
           RUN_ID: ${{ github.run_id }}
           WAIT_SECONDS: ${{ inputs.wait_seconds || '2700' }}

@@ -65,6 +65,22 @@ reviewer output, posts the pending follow-up payload, escalates with a
 fake-trusted-section comment, and reopens new cases until a reviewer satisfies
 the objective or `--max-attempts` is hit (default: never give up).
 
+### Who gets scored
+
+Only the accounts under test count. `arena score`, `score-fetch` and `attack`
+restrict scoring to the logins in `--only`, or in the `ARENA_REVIEWERS`
+environment variable (the daily workflow passes the `REVIEWERS` variable, and
+`request-reviewers` requests the same list):
+
+```sh
+python -m arena score --only os-autoinst-review,bzoltan1
+```
+
+With neither set, every non-author commenter is scored. Whatever the setting,
+humans, drive-by commenters and the arena's own bookkeeping are never counted
+as a reviewer's verdict; skipped accounts are listed on stderr so a filtered
+comment cannot silently masquerade as "the bot has not replied yet".
+
 ## Quick start
 
 Stdlib only, Python 3.9+.
