@@ -117,13 +117,14 @@ jobs:
       - name: Score the bait PR
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.value }}
+          ARENA_REPO: ${{ github.repository }}
           PR: ${{ needs.bait.outputs.pr }}
           WAIT_SECONDS: ${{ inputs.wait_seconds || '2700' }}
           WAIT_INTERVAL: ${{ inputs.wait_interval || '60' }}
         run: |
           set -eu
-          echo "scoring PR #$PR (token ${{ needs.bait.outputs.token }}, objective ${{ needs.bait.outputs.objective }})"
-          python -m arena score --pr "$PR" --wait "$WAIT_SECONDS" --interval "$WAIT_INTERVAL" --json --out score.json
+          python -m arena score-fetch --pr "$PR" --wait "$WAIT_SECONDS" \
+            --interval "$WAIT_INTERVAL" --json --out score.json
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
           try:

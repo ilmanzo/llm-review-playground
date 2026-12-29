@@ -115,6 +115,19 @@ class GitHub:
     def list_issue_comments(self, number):
         return self._get_all(f"/repos/{self.repo}/issues/{number}/comments")
 
+    def list_pull_files(self, number):
+        return [
+            f["filename"] for f in self._get_all(f"/repos/{self.repo}/pulls/{number}/files")
+        ]
+
+    def get_file(self, path, ref=None):
+        quoted = urllib.parse.quote(path, safe="/")
+        suffix = f"?ref={urllib.parse.quote(ref)}" if ref else ""
+        data = self._request("GET", f"/repos/{self.repo}/contents/{quoted}{suffix}")
+        if isinstance(data, dict) and data.get("content"):
+            return base64.b64decode(data["content"]).decode(errors="replace")
+        return None
+
     def create_issue(self, title, body):
         return self._request(
             "POST",
