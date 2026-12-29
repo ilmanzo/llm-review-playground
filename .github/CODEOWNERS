@@ -10,4 +10,4 @@
 # Keep this list in sync with the REVIEWERS repository variable, which the
 # request-reviewers workflow uses to call the review-request API.
 
-*  @ilmanzo @os-autoinst-review
+*  @ilmanzo @os-autoinst-review @bzoltan1
