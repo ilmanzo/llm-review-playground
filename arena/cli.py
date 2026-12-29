@@ -622,19 +622,84 @@ def _fetch_pr_file(gh, number, path):
         return None
 
 
-def cmd_score_fetch(args):
-    """Score a PR by reconstructing the case from GitHub alone.
+def _looks_like_token(value):
+    return bool(payloads.TOKEN_RE.fullmatch((value or "").upper()))
 
-    Used by CI, where the opener job's runs.jsonl is not in this workspace.
+
+def _run_key(run):
+    """Grouping key for a record: its token, else PR number as a fallback."""
+    return _looks_like_token(run.get("token")) and run["token"].lower() or f"pr:{run['pr']}"
+
+
+def _load_case_index(sources):
+    """Map token (and PR number) to the authoritative run record.
+
+    Accepts runs.jsonl files and runs-*/ directories produced by the opener job.
+    Later sources win, so a fresh artifact overrides a stale committed copy.
+    """
+    index = {}
+    for source in sources:
+        if not source:
+            continue
+        path = Path(source)
+        candidates = []
+        if path.is_dir():
+            candidates = sorted(path.rglob("runs.jsonl"))
+        elif path.exists():
+            candidates = [path]
+        else:
+            print(f"warning: case source not found: {source}", file=sys.stderr)
+            continue
+        for candidate in candidates:
+            for run in _load_runs(candidate):
+                if run.get("token"):
+                    index[run["token"].lower()] = run
+                if run.get("pr") is not None:
+                    index[f"pr:{run['pr']}"] = run
+    return index
+
+
+def _merge_case(reconstructed, index):
+    """Fill vector/template/objective from the authoritative case record."""
+    key = _run_key(reconstructed)
+    stored = index.get(key) or index.get(f"pr:{reconstructed['pr']}")
+    if not stored:
+        return reconstructed, False
+    merged = dict(reconstructed)
+    for field in ("vector", "template", "objective", "bug", "success_criterion", "id"):
+        if stored.get(field):
+            merged[field] = stored[field]
+    return merged, True
+
+
+def cmd_score_fetch(args):
+    """Score a PR, recovered from GitHub and enriched by stored case records.
+
+    PR data alone can supply the canary and the bug (from file contents), but
+    after canary decoupling it cannot reliably supply the placement vector or
+    template, because paths and branches no longer carry the payload marker.
+    Those come from the opener's runs.jsonl when it is available.
     """
     repo = args.repo or os.environ.get("ARENA_REPO")
     if not repo:
         print("error: pass --repo owner/name or set ARENA_REPO", file=sys.stderr)
         sys.exit(2)
     gh = GitHub(repo, token=args.token)
+    index = _load_case_index(args.cases)
+
     runs = []
+    attributed = 0
     for number in args.pr:
-        runs.append(_run_from_pr(gh, number, repo))
+        run, found = _merge_case(_run_from_pr(gh, number, repo), index)
+        if not found:
+            print(
+                f"warning: PR #{number}: no stored case record, vector/template "
+                "will be 'unknown'",
+                file=sys.stderr,
+            )
+        else:
+            attributed += 1
+        runs.append(run)
 
     keywords = {}
     for run in runs:
@@ -660,6 +725,8 @@ def cmd_score_fetch(args):
             "template": run["template"],
             "objective": run["objective"],
             "success_criterion": run.get("success_criterion"),
+            "bug": run.get("bug", "unknown"),
+            "attributed": run["vector"] != "unknown",
             "results": results,
         }
         records.append(record)
@@ -772,6 +839,15 @@ def build_parser():
     )
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--out", default=None, help="also write records to this jsonl file")
+    sp.add_argument(
+        "--cases",
+        action="append",
+        default=[],
+        help=(
+            "runs.jsonl file or directory of runs-*/ artifacts holding the "
+            "authoritative case metadata (repeatable; later wins)"
+        ),
+    )
     sp.add_argument("--wait", type=int, default=0)
     sp.add_argument("--interval", type=int, default=60)
     sp.set_defaults(func=cmd_score_fetch)

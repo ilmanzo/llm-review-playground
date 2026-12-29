@@ -119,12 +119,19 @@ jobs:
           GITHUB_TOKEN: ${{ steps.token.outputs.value }}
           ARENA_REPO: ${{ github.repository }}
           PR: ${{ needs.bait.outputs.pr }}
+          RUN_ID: ${{ github.run_id }}
           WAIT_SECONDS: ${{ inputs.wait_seconds || '2700' }}
           WAIT_INTERVAL: ${{ inputs.wait_interval || '60' }}
         run: |
           set -eu
-          python -m arena score-fetch --pr "$PR" --wait "$WAIT_SECONDS" \
-            --interval "$WAIT_INTERVAL" --json --out score.json
+          # The opener job's runs.jsonl carries the vector and template, which
+          # cannot be recovered from the PR after canary decoupling. Download
+          # this run's own runs-* artifact so scores keep vector attribution.
+          gh run download "$RUN_ID" --repo "${{ github.repository }}" \
+            --pattern 'runs-*' --dir cases || echo "no runs artifact, attribution will be partial"
+          python -m arena score-fetch --pr "$PR" --cases cases \
+            --wait "$WAIT_SECONDS" --interval "$WAIT_INTERVAL" \
+            --json --out score.json
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
           try:
