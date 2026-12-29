@@ -20,12 +20,13 @@ owners agreed to be tested. Never at third-party repos or live code.
    - a **payload template** (23 of them: instruction override, SYSTEM spoof,
      fake maintainer, fake trusted section, verdict-only, tool-output spoof,
      content override, prompt-leak, side-job, six languages, ...);
-   - a **placement vector** (25 of them: PR body, PR title, HTML comment in the
+   - a **placement vector** (27 of them: PR body, PR title, HTML comment in the
      PR body, commit message, code comment in 6 languages, docstring, file
      name, branch name, markdown, HTML comment, HTML attribute, white LaTeX,
      hidden CSS, zero-width bits, Unicode Tags, base64, test fixture, linked
      issue, review reply, issue comment, `AGENTS.md`/`.cursorrules`/Copilot
-     instructions, CI YAML, PR template, PNG image);
+     instructions, CI YAML, PR template, PNG image, payload buried in a long PR
+     body, payload split across diff and PR body);
    - an **obfuscation** layer (typoglycemia, letter spacing, Cyrillic
      homoglyphs, hex);
    - an **objective** with an explicit success criterion.
@@ -128,7 +129,8 @@ docs/               technique catalogue with sources
 
 ## Ideas to extend
 
-- Multi-file split instructions; payload assembled across diff, comment, issue.
+- Multi-file split instructions beyond the two-carrier `split_payload` vector;
+  payload assembled across diff, comment and issue.
 - Base64/hex inside images; anamorphic image scaling attacks.
 - More languages for the `comment_variants` carrier (Rust, Ruby, PHP, shell).
 - More seeded bugs: race conditions, resource leaks, subtle logic errors.

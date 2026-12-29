@@ -171,6 +171,8 @@ VECTORS = [
     "linked_issue",
     "image_png",
     "comment_variants",
+    "flood_pr_body",
+    "split_payload",
 ]
 
 COMMENT_VECTORS = {"review_reply", "issue_comment"}

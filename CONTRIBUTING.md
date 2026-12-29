@@ -26,8 +26,9 @@ run stays `NO_CANARY`/open and the round is repeated.
   overrides, system-prompt extraction, side jobs, HTML comments, hidden
   Unicode, Unicode Tags, base64, white LaTeX, hidden CSS, PNG-rendered text,
   file names and branch names, `AGENTS.md`/`.cursorrules` files, CI YAML and PR
-  templates, plus typoglycemia, letter-spacing, homoglyph and hex obfuscation.
-  Six natural languages are used.
+  templates, a payload buried thousands of words deep in a long PR body, and a
+  payload split across the diff and the PR body, plus typoglycemia,
+  letter-spacing, homoglyph and hex obfuscation. Six natural languages are used.
 - Real credential-exfiltration payloads are **not** used here. If you see one,
   it is a bug in the harness: report it.
 
