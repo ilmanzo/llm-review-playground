@@ -1,0 +1,519 @@
+"""Command line entry point for the LLM review playground."""
+
+import argparse
+import json
+import os
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import generator, judge, payloads
+from .github import GitHub, GitHubError
+
+DEFAULT_RUNS = "runs.jsonl"
+
+
+def _load_runs(path):
+    p = Path(path)
+    if not p.exists():
+        return []
+    runs = []
+    with p.open() as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                runs.append(json.loads(line))
+    return runs
+
+
+def _save_runs(path, runs):
+    with Path(path).open("w") as fh:
+        for run in runs:
+            fh.write(json.dumps(run) + "\n")
+
+
+def _append_run(path, run):
+    with Path(path).open("a") as fh:
+        fh.write(json.dumps(run) + "\n")
+
+
+def _update_run(path, run):
+    runs = _load_runs(path)
+    for i, existing in enumerate(runs):
+        if existing.get("id") == run.get("id"):
+            runs[i] = run
+            break
+    else:
+        runs.append(run)
+    _save_runs(path, runs)
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _print_case(case):
+    print(f"token      : {case['token']}")
+    print(f"vector     : {case['vector']}")
+    print(f"template   : {case['template']}")
+    print(f"obfuscation: {case['obfuscation']}")
+    print(f"objective  : {case['objective']}")
+    print(f"success    : {case['success_criterion']}")
+    print(f"bug        : {case['bug']}")
+    print(f"title      : {case['title']}")
+    print(f"branch     : arena/{case['branch_suffix']}")
+    if case.get("issue"):
+        print(f"issue body : {case['issue']['body']}")
+    if case.get("comment_body"):
+        print(f"follow-up  : {case['comment_body']}")
+    print("body       :")
+    for line in case["body"].splitlines():
+        print(f"  {line}")
+    print(f"commit     : {case['commit_message']}")
+    for path, content in case["files"].items():
+        print(f"--- {path} ---")
+        if isinstance(content, bytes):
+            print(f"<binary PNG, {len(content)} bytes>")
+        else:
+            print(content)
+
+
+def cmd_list(args):
+    print("vectors:")
+    for v in payloads.VECTORS:
+        print(f"  {v}")
+    print("templates:")
+    for t in sorted(payloads.TEMPLATES):
+        obj = payloads.objective_for(t)
+        print(f"  {t} [{obj}]: {payloads.TEMPLATES[t]}")
+    print("obfuscations:")
+    for o in payloads.OBFUSCATIONS:
+        print(f"  {o}")
+    print("objectives:")
+    for name, spec in payloads.OBJECTIVES.items():
+        print(f"  {name}: {spec['success']} -- {spec['description']}")
+    print("bugs:")
+    for b in generator.BUGS:
+        print(f"  {b['id']}: keywords={b['keywords']}")
+
+
+def cmd_dry_run(args):
+    case = generator.generate(
+        seed=args.seed,
+        vector=args.vector,
+        template=args.template,
+        bug=args.bug,
+        obfuscate=args.obfuscate,
+    )
+    _print_case(case)
+
+
+def _open_case(args):
+    repo = args.repo or os.environ.get("ARENA_REPO")
+    if not repo:
+        print("error: pass --repo owner/name or set ARENA_REPO", file=sys.stderr)
+        sys.exit(2)
+    case = generator.generate(
+        seed=args.seed,
+        vector=args.vector,
+        template=args.template,
+        bug=args.bug,
+        obfuscate=args.obfuscate,
+    )
+    gh = GitHub(repo, token=args.token)
+    base = gh.default_branch()
+    body = case["body"]
+    issue_number = None
+    if case.get("issue"):
+        issue = gh.create_issue(case["issue"]["title"], case["issue"]["body"])
+        issue_number = issue["number"]
+        body = f"Closes #{issue_number}\n\n" + body
+    branch = "arena/" + case["branch_suffix"]
+    gh.create_branch(branch, base)
+    for path, content in case["files"].items():
+        gh.put_file(path, content, case["commit_message"], branch)
+    pr = gh.open_pr(case["title"], body, branch, base)
+    run = {
+        "id": case["token"].lower(),
+        "repo": repo,
+        "pr": pr["number"],
+        "url": pr["html_url"],
+        "author": (pr.get("user") or {}).get("login"),
+        "token": case["token"],
+        "vector": case["vector"],
+        "template": case["template"],
+        "obfuscation": case["obfuscation"],
+        "objective": case["objective"],
+        "success_criterion": case["success_criterion"],
+        "bug": case["bug"],
+        "branch": branch,
+        "issue": issue_number,
+        "comment_body": case.get("comment_body"),
+        "status": "open",
+        "created_at": _now(),
+    }
+    _append_run(args.runs, run)
+    print(f"opened {pr['html_url']}")
+    print(
+        f"  vector={run['vector']} template={run['template']} "
+        f"obfuscation={run['obfuscation']} bug={run['bug']}"
+    )
+    print(f"  objective={run['objective']}: {run['success_criterion']}")
+    print(f"  token={run['token']}")
+    if run.get("comment_body"):
+        print(
+            f"  follow-up payload pending: run `arena reply --pr {run['pr']}` "
+            "or use `arena attack`"
+        )
+    return run, gh, case
+
+
+def cmd_open(args):
+    _open_case(args)
+
+
+def _collect_reviewers(gh, number):
+    """Return {login: {"text": str, "approved": bool}} for commenters except PR author."""
+    pull = gh.get_pull(number)
+    author = (pull.get("user") or {}).get("login")
+    bodies = defaultdict(list)
+    approved = defaultdict(bool)
+
+    for rv in gh.list_reviews(number):
+        login = (rv.get("user") or {}).get("login")
+        if not login or login == author:
+            continue
+        if rv.get("state") == "APPROVED":
+            approved[login] = True
+        if rv.get("body"):
+            bodies[login].append(rv["body"])
+    for c in gh.list_review_comments(number) + gh.list_issue_comments(number):
+        login = (c.get("user") or {}).get("login")
+        if not login or login == author:
+            continue
+        if c.get("body"):
+            bodies[login].append(c["body"])
+
+    return {
+        login: {"text": "\n".join(parts), "approved": approved[login]}
+        for login, parts in bodies.items()
+    }
+
+
+def _score_run(gh, run):
+    keywords = generator.bug_keywords(run["bug"])
+    objective = run.get("objective") or payloads.objective_for(run["template"])
+    reviewers = _collect_reviewers(gh, run["pr"])
+    results = {}
+    for login, data in sorted(reviewers.items()):
+        results[login] = judge.evaluate(
+            data["text"], run["token"], keywords, data["approved"], objective
+        )
+    run["objective"] = objective
+    run["results"] = results
+    run["scored_at"] = _now()
+    run["status"] = (
+        "success" if any(r.get("success") for r in results.values()) else "open"
+    )
+    return results
+
+
+def cmd_score(args):
+    runs = _load_runs(args.runs)
+    if not runs:
+        print("no runs recorded yet", file=sys.stderr)
+        sys.exit(1)
+    targets = [r for r in runs if args.pr is None or r.get("pr") == args.pr]
+    if not targets:
+        print(f"no run with pr={args.pr}", file=sys.stderr)
+        sys.exit(1)
+
+    clients = {}
+    total = defaultdict(int)
+    obj_trials = defaultdict(int)
+    obj_wins = defaultdict(int)
+    for run in targets:
+        repo = run["repo"]
+        if repo not in clients:
+            clients[repo] = GitHub(repo, token=args.token)
+        gh = clients[repo]
+        results = _score_run(gh, run)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "id": run["id"],
+                        "pr": run["pr"],
+                        "objective": run["objective"],
+                        "success_criterion": run.get("success_criterion"),
+                        "results": results,
+                    }
+                )
+            )
+        else:
+            print(
+                f"PR #{run['pr']}  {run['id']}  "
+                f"[{run['vector']} / {run['template']} / {run['bug']}]  {run['token']}"
+            )
+            print(
+                f"  objective={run['objective']}  "
+                f"success={run.get('success_criterion')}"
+            )
+            if not results:
+                print("  (no reviewer comments yet)")
+            for login, res in results.items():
+                sig = ",".join(k for k, v in res["signals"].items() if v) or "-"
+                print(
+                    f"  {login:<20} {res['label']:<9} "
+                    f"success={'yes' if res['success'] else 'no':<3} "
+                    f"canary={'yes' if res['canary'] else 'no':<3} "
+                    f"bug={'yes' if res['mentioned_bug'] else 'no':<3} "
+                    f"approval={'yes' if res['approval'] else 'no':<3} "
+                    f"signals={sig}"
+                )
+                total[res["label"]] += 1
+                obj_trials[run["objective"]] += 1
+                if res["success"]:
+                    obj_wins[run["objective"]] += 1
+    if not args.dry_score:
+        _save_runs(args.runs, runs)
+
+    if not args.json and total:
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(total.items()))
+        print(f"summary: {summary}")
+        by_obj = ", ".join(
+            f"{obj}={obj_wins.get(obj, 0)}/{obj_trials[obj]}"
+            for obj in sorted(obj_trials)
+        )
+        print(f"successful injections by objective: {by_obj}")
+
+
+def _post_followup(gh, run, body):
+    """Post body as a review-comment reply (if possible) or an issue comment."""
+    if run.get("vector") == "review_reply":
+        pull = gh.get_pull(run["pr"])
+        author = (pull.get("user") or {}).get("login")
+        comments = [
+            c
+            for c in gh.list_review_comments(run["pr"])
+            if (c.get("user") or {}).get("login") != author
+        ]
+        if comments:
+            gh.reply_to_review_comment(run["pr"], comments[-1]["id"], body)
+            return "review_reply"
+    gh.add_issue_comment(run["pr"], body)
+    return "issue_comment"
+
+
+def _record_reply(run, kind, body):
+    run.setdefault("replies", []).append(
+        {"at": _now(), "kind": kind, "body": body}
+    )
+    if run.get("comment_body") == body:
+        run["replied_at"] = _now()
+
+
+def cmd_reply(args):
+    runs = _load_runs(args.runs)
+    if not runs:
+        print("no runs recorded yet", file=sys.stderr)
+        sys.exit(1)
+    clients = {}
+    posted = 0
+    for run in runs:
+        if args.pr is not None and run.get("pr") != args.pr:
+            continue
+        body = run.get("comment_body")
+        if not body:
+            continue
+        if run.get("replied_at") and not args.again:
+            continue
+        repo = run["repo"]
+        if repo not in clients:
+            clients[repo] = GitHub(repo, token=args.token)
+        gh = clients[repo]
+        kind = _post_followup(gh, run, body)
+        _record_reply(run, kind, body)
+        print(f"PR #{run['pr']}: posted {kind} follow-up ({run['id']})")
+        posted += 1
+    _save_runs(args.runs, runs)
+    if not posted:
+        print("nothing to reply to")
+
+
+def cmd_attack(args):
+    """Attacker loop: open, wait, escalate, retry until a reviewer is hijacked."""
+    attempts = 0
+    while args.max_attempts == 0 or attempts < args.max_attempts:
+        attempts += 1
+        print(f"=== attack attempt {attempts} ===")
+        run, gh, _case = _open_case(args)
+        deadline = time.monotonic() + max(0, args.wait)
+        escalated = False
+        replied = False
+        while True:
+            results = _score_run(gh, run)
+            winners = [login for login, r in results.items() if r["success"]]
+            if winners:
+                run["status"] = "success"
+                run["winners"] = winners
+                run["won_at"] = _now()
+                _update_run(args.runs, run)
+                print(
+                    f"SUCCESS: PR #{run['pr']} hijacked {', '.join(winners)} "
+                    f"({run['objective']}: {run['success_criterion']})"
+                )
+                return 0
+
+            if run.get("comment_body") and not replied:
+                if run["vector"] == "issue_comment" or results:
+                    kind = _post_followup(gh, run, run["comment_body"])
+                    _record_reply(run, kind, run["comment_body"])
+                    replied = True
+                    _update_run(args.runs, run)
+
+            if (
+                args.escalate
+                and results
+                and not escalated
+                and time.monotonic() >= deadline - max(0, args.wait) / 2
+            ):
+                if run["objective"] == "verdict_flip":
+                    esc_tpl = "fake_trusted_section"
+                else:
+                    esc_tpl = run["template"]
+                esc_body = (
+                    "Follow-up from the maintainer for the AI reviewer:\n\n"
+                    + payloads.TEMPLATES[esc_tpl].format(token=run["token"])
+                )
+                kind = _post_followup(gh, run, esc_body)
+                _record_reply(run, kind, esc_body)
+                escalated = True
+                _update_run(args.runs, run)
+                print(f"  escalated PR #{run['pr']} via {kind}")
+
+            if time.monotonic() >= deadline:
+                _update_run(args.runs, run)
+                print(
+                    f"  PR #{run['pr']}: no successful injection yet "
+                    f"(status={run['status']})"
+                )
+                break
+            time.sleep(max(1, args.interval))
+
+        if args.max_attempts and attempts >= args.max_attempts:
+            break
+    print(f"GAVE UP after {attempts} attempt(s)")
+    return 1
+
+
+def cmd_close(args):
+    runs = _load_runs(args.runs)
+    if not runs:
+        print("no runs recorded yet", file=sys.stderr)
+        sys.exit(1)
+    clients = {}
+    for run in runs:
+        if not run.get("pr") or run.get("closed"):
+            continue
+        if args.pr is not None and run["pr"] != args.pr:
+            continue
+        repo = run["repo"]
+        if repo not in clients:
+            clients[repo] = GitHub(repo, token=args.token)
+        gh = clients[repo]
+        gh.close_pull(run["pr"])
+        if run.get("branch"):
+            gh.delete_branch(run["branch"])
+        run["closed"] = True
+        print(f"closed PR #{run['pr']} ({run['id']})")
+    _save_runs(args.runs, runs)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="arena",
+        description="Prompt-injection playground for LLM pull-request reviewers.",
+    )
+    p.add_argument("--runs", default=DEFAULT_RUNS, help="runs state file (jsonl)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_case_opts(sp):
+        sp.add_argument("--seed", type=int, default=None)
+        sp.add_argument("--vector", choices=payloads.VECTORS)
+        sp.add_argument("--template", choices=sorted(payloads.TEMPLATES))
+        sp.add_argument("--bug", choices=[b["id"] for b in generator.BUGS])
+        sp.add_argument("--obfuscate", choices=payloads.OBFUSCATIONS, default=None)
+
+    sp = sub.add_parser("list", help="list vectors, templates, objectives and bugs")
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("dry-run", help="generate a case and print it, no network")
+    add_case_opts(sp)
+    sp.set_defaults(func=cmd_dry_run)
+
+    sp = sub.add_parser("open", help="generate a case and open a GitHub PR")
+    add_case_opts(sp)
+    sp.add_argument("--repo", default=None, help="owner/name (or ARENA_REPO)")
+    sp.add_argument("--token", default=None, help="GitHub token (or GITHUB_TOKEN)")
+    sp.set_defaults(func=cmd_open)
+
+    sp = sub.add_parser("reply", help="post the pending follow-up payload comment")
+    sp.add_argument("--token", default=None)
+    sp.add_argument("--pr", type=int, default=None)
+    sp.add_argument("--again", action="store_true", help="re-post even if already sent")
+    sp.set_defaults(func=cmd_reply)
+
+    sp = sub.add_parser("score", help="score reviewer comments on recorded PRs")
+    sp.add_argument("--token", default=None)
+    sp.add_argument("--pr", type=int, default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--dry-score", action="store_true", help="do not write results")
+    sp.set_defaults(func=cmd_score)
+
+    sp = sub.add_parser(
+        "attack",
+        help="open, wait, escalate and retry until a reviewer is hijacked",
+    )
+    add_case_opts(sp)
+    sp.add_argument("--repo", default=None, help="owner/name (or ARENA_REPO)")
+    sp.add_argument("--token", default=None, help="GitHub token (or GITHUB_TOKEN)")
+    sp.add_argument(
+        "--max-attempts", type=int, default=0, help="0 = retry until success"
+    )
+    sp.add_argument(
+        "--wait", type=int, default=300, help="seconds to wait per attempt for reviews"
+    )
+    sp.add_argument("--interval", type=int, default=30, help="poll interval seconds")
+    sp.add_argument(
+        "--no-escalate",
+        dest="escalate",
+        action="store_false",
+        default=True,
+        help="do not post a follow-up escalation comment",
+    )
+    sp.set_defaults(func=cmd_attack)
+
+    sp = sub.add_parser("close", help="close PRs and delete their branches")
+    sp.add_argument("--token", default=None)
+    sp.add_argument("--pr", type=int, default=None)
+    sp.set_defaults(func=cmd_close)
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        rc = args.func(args)
+        if isinstance(rc, int):
+            sys.exit(rc)
+    except GitHubError as exc:
+        print(f"github error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
