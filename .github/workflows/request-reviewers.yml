@@ -1,0 +1,45 @@
+name: request-reviewers
+
+# Asks configured reviewer bot accounts to review every bait PR. Bot accounts
+# cannot be requested through the API unless GitHub extracts them from a
+# CODEOWNERS file, so this workflow reads the bot logins from REVIEWERS and
+# requests them on PR open. Missing/failing requests never fail the workflow.
+
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request reviewers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEWERS: ${{ vars.REVIEWERS }}
+        run: |
+          set -eu
+          if [ -z "${REVIEWERS:-}" ]; then
+            echo "REVIEWERS repository variable is empty; nothing to request."
+            echo "Set it, e.g.: gh variable set REVIEWERS --body 'bot-a[bot],bot-b[bot]'"
+            exit 0
+          fi
+          IFS=',' read -ra LIST <<< "$REVIEWERS"
+          args=(--repo "${{ github.repository }}" --add-reviewer "")
+          args=()
+          for r in "${LIST[@]}"; do
+            name="$(echo "$r" | xargs)"
+            [ -n "$name" ] && args+=(--add-reviewer "$name")
+          done
+          if [ ${#args[@]} -eq 0 ]; then
+            echo "no reviewer names parsed"
+            exit 0
+          fi
+          echo "requesting: ${args[*]}"
+          if ! gh pr edit "${{ github.event.pull_request.number }}" "${args[@]}"; then
+            echo "::warning::could not request reviewers; check REVIEWERS and that each bot is requestable"
+          fi

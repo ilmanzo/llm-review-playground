@@ -1,0 +1,10 @@
+# Reviewers listed here are requested automatically on every bait PR.
+# Add one line per reviewer bot account (GitHub App bot logins or user accounts).
+# Bot APIs only grant review requests to accounts that can be requested:
+# a real user collaborator, or an App installed on this repository.
+
+# *  @your-reviewer-bot
+# *  @another-reviewer-bot
+
+# Until a real bot is added, the repository owner keeps the file valid.
+*  @ilmanzo
